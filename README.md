@@ -93,4 +93,4 @@ Tool Use Fix (合并显示 + 体验优化)
 
 ## License
 
-MIT
+AGPL-3.0
