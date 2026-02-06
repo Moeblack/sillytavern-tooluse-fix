@@ -1,0 +1,12 @@
+{
+  "display_name": "Tool Use Fix",
+  "loading_order": 200,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "",
+  "author": "Moeblack",
+  "version": "0.1.0",
+  "description": "Strips unnecessary suffix prompts (jailbreak, thinking instructions, prefill) from tool call continuations to improve response quality and save tokens.",
+  "homePage": "https://github.com/Moeblack/sillytavern-tooluse-fix"
+}
