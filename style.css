@@ -8,10 +8,10 @@
   display: none !important;
 }
 
-/* Tool Use Fix: show swipe controls on the basket proxy message */
-body:not(.hideAllSwipeButtons) .mes[data-tooluse-swipe-proxy="true"] :is(.swipe_left, .swipe_right, .swipes-counter) {
-  opacity: 0.3 !important;
-  visibility: visible !important;
-  interactivity: auto !important;
-  pointer-events: auto !important;
+/* Hide swipe controls on basket — ST's swipe API has hard limitations
+   (mesId == chat.length-1 + isMessageSwipeable check) that make proxy
+   swipe unreliable in tool-call turns. Disabled until ST provides a
+   proper API for swiping non-last messages. */
+.mes[data-tooluse-basket="true"] :is(.swipe_left, .swipe_right, .swipes-counter) {
+  display: none !important;
 }
