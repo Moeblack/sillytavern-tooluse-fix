@@ -430,65 +430,25 @@
     if (installSwipeProxyHandlers._installed) return;
     installSwipeProxyHandlers._installed = true;
 
-    // Click proxy: basket chevrons -> swipe the last message in chat.
-    //
-    // ST's swipe() resolves mesId from event.currentTarget's closest .mes[mesid].
-    // We find the actual last message's DOM element and trigger a native click
-    // on its .swipe_right / .swipe_left button, so ST resolves everything naturally.
-    //
-    // Message order in a tool-call turn:
-    //   [basket(assistant)] → [tool_invocation(system)] → [continuation(assistant)]
-    // chat[last] = continuation — this is what should be swiped.
-    //
-    // If chat[last] is somehow a system message (isSmallSys), we walk backwards
-    // to find the last swipeable assistant message and click its swipe button.
-
-    function findLastSwipeTarget() {
-      var chat = ctx.chat;
-      if (!Array.isArray(chat) || chat.length === 0) return -1;
-
-      // Prefer chat.length - 1 (ST requires this for isMessageSwipeable)
-      var last = chat[chat.length - 1];
-      if (last && !last.is_user && !last.is_system &&
-          !(last.extra && last.extra.isSmallSys)) {
-        return chat.length - 1;
-      }
-
-      // Fallback: can't swipe a system message at the end.
-      // Log a warning — this shouldn't normally happen in a completed tool-call turn.
-      console.warn(LOG_PREFIX + ' Last message is not swipeable (is_system/isSmallSys). Swipe proxy cannot work.');
-      return -1;
-    }
-
-    $(document).on('click', '.mes[data-tooluse-swipe-proxy="true"] .swipe_right', function (e) {
-      e && e.preventDefault && e.preventDefault();
-      e && e.stopPropagation && e.stopPropagation();
+    // Click proxy: basket chevrons -> swipe last message (DO NOT pass the click event)
+    $(document).on('click', '.mes[data-tooluse-swipe-proxy="true"] .swipe_right', async function (e) {
       try {
-        var targetIdx = findLastSwipeTarget();
-        if (targetIdx < 0) return;
-        var targetEl = $('#chat .mes[mesid="' + targetIdx + '"]');
-        if (targetEl.length) {
-          // Ensure the hidden element's swipe button is clickable
-          var btn = targetEl.find('.swipe_right');
-          btn.prop('hidden', false);
-          btn[0] && btn[0].click();
+        e && e.preventDefault && e.preventDefault();
+        e && e.stopPropagation && e.stopPropagation();
+        if (ctx && ctx.swipe && typeof ctx.swipe.right === 'function') {
+          await ctx.swipe.right(null, { source: 'keyboard', repeated: false });
         }
       } catch (err) {
         console.warn(LOG_PREFIX + ' Swipe proxy (right) failed', err);
       }
     });
 
-    $(document).on('click', '.mes[data-tooluse-swipe-proxy="true"] .swipe_left', function (e) {
-      e && e.preventDefault && e.preventDefault();
-      e && e.stopPropagation && e.stopPropagation();
+    $(document).on('click', '.mes[data-tooluse-swipe-proxy="true"] .swipe_left', async function (e) {
       try {
-        var targetIdx = findLastSwipeTarget();
-        if (targetIdx < 0) return;
-        var targetEl = $('#chat .mes[mesid="' + targetIdx + '"]');
-        if (targetEl.length) {
-          var btn = targetEl.find('.swipe_left');
-          btn.prop('hidden', false);
-          btn[0] && btn[0].click();
+        e && e.preventDefault && e.preventDefault();
+        e && e.stopPropagation && e.stopPropagation();
+        if (ctx && ctx.swipe && typeof ctx.swipe.left === 'function') {
+          await ctx.swipe.left(null, { source: 'keyboard', repeated: false });
         }
       } catch (err) {
         console.warn(LOG_PREFIX + ' Swipe proxy (left) failed', err);
