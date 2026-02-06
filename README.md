@@ -33,9 +33,17 @@ SillyTavern 原版 Tool Calling 会将一次 AI 回复拆成多条消息：
 - **消息合并显示**：工具调用详情折叠在 `<details>` 块中，图片直接显示
 - **编辑器可用**：合并后的纯文字写入 `basket.mes`，编辑器不再为空
 - **角色名修正**：自动修正 basket 消息显示角色卡名字（而非 "SillyTavern System"）
-- **Swipe 代理**：basket 消息上的 swipe 操作转发到实际的最后一条消息
 - **Suffix Prompt 清理**：移除工具调用续写中多余的后缀提示（Jailbreak、思考指令等），节省 token
 - **幂等安全**：重复 rebuild 不会丢失任何文本
+- **不影响普通消息**：未使用工具的普通对话完全不受影响
+
+### 已知限制
+
+- **Swipe（重新生成）不可用**：在包含工具调用的 basket 消息上，swipe 按钮被隐藏。这是 SillyTavern 上游的架构限制——`isMessageSwipeable()` 硬编码要求 `messageId == chat.length - 1`，而工具调用轮次中最后一条消息通常是系统消息（`isSmallSys: true`），无法通过检查。**普通不涉及工具调用的消息 swipe 完全正常。**
+
+> **征求解决方案**：如果你知道如何在 SillyTavern 扩展层面可靠地实现对非最后一条消息的 swipe/regenerate，欢迎提 Issue 或 PR！
+> 
+> 相关上游限制代码：[`script.js` L8875 `isMessageSwipeable()`](https://github.com/SillyTavern/SillyTavern/blob/release/public/script.js) — `(messageId == chat.length - 1)`
 
 ---
 
