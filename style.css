@@ -1,0 +1,9 @@
+/* Tool Use Fix: hide tool invocation messages (CSS-hidden, data stays in chat for API) */
+.mes.toolCall {
+  display: none;
+}
+
+/* Hide continuation messages that have been merged into the basket */
+.mes[data-tooluse-hidden="true"] {
+  display: none;
+}

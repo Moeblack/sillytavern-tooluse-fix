@@ -1,0 +1,10 @@
+feat: 篮子模型 + display_text 实现图文合并
+
+- 基于 extra.display_text 实现篮子：chat 数组不动（API 格式完整），
+  display_text 提供合并后的展示内容
+- TOOL_CALLS_RENDERED: 提取 tool_invocations 构建 details 折叠块 +
+  读取 mcp_images 生成图片，追加到篮子 display_text
+- CHARACTER_MESSAGE_RENDERED: continuation 文字追加到篮子
+- CSS 隐藏 .toolCall 和 [data-tooluse-hidden] 消息
+- 零 splice、零 reloadCurrentChat、零改 mes
+- 使用 updateMessageBlock 走 ST 完整 messageFormatting 管线

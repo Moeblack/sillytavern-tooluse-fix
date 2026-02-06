@@ -1,27 +1,17 @@
 /**
- * Tool Use Fix — strips unnecessary suffix prompts from tool call continuations.
+ * Tool Use Fix — fixes SillyTavern's tool calling UX issues.
  *
- * Problem:
- * SillyTavern unconditionally appends suffix prompts (jailbreak, custom thinking
- * instructions, assistant prefill) after Chat History. When the last chat message
- * is a tool result (tool call continuation), these suffix prompts are semantically
- * wrong — the AI already "thought" before calling the tool, and now just needs to
- * respond to the tool result naturally.
+ * 1. Strips suffix prompts from tool call continuations
+ *    (CHAT_COMPLETION_PROMPT_READY)
  *
- * This causes:
- * - Token waste (600+ tokens per continuation)
- * - Semantic confusion (AI asked to "think carefully" about a tool result)
- * - Broken response flow (AI over-thinks instead of naturally continuing)
+ * 2. "Basket" model via extra.display_text: merges tool call fragments
+ *    into a single visual message WITHOUT modifying mes or deleting messages.
+ *    - chat array stays intact (API sees proper tool calling message sequence)
+ *    - display_text on the basket message shows merged content
+ *    - CSS hides tool invocation + continuation messages
  *
- * Solution:
- * Hook into CHAT_COMPLETION_PROMPT_READY (fires after full prompt assembly,
- * including regex scripts and World Info injection, but before API request).
- * Detect tool call continuations and strip the suffix prompts.
- *
- * Detection:
- * If the last `role: tool` message appears AFTER the last `role: user` message
- * in the prompt array, this is a tool call continuation (no new user turn after
- * the tool result). Otherwise it's a normal conversation turn — don't touch.
+ * Works with any tool calling extension. Reads extra.mcp_images (written
+ * by MCP Client) for image URLs.
  *
  * Related SillyTavern issues: #3855, #4250
  */
@@ -29,99 +19,263 @@
 (function () {
   'use strict';
 
-  const LOG_PREFIX = '[Tool Use Fix]';
+  var LOG_PREFIX = '[Tool Use Fix]';
+  var BASKET_FLAG = 'tooluse_basket';
 
-  /**
-   * Detects if the current prompt is a tool call continuation and strips
-   * unnecessary suffix prompts between the tool result and the AI's response.
-   *
-   * @param {Array<{role: string, content?: string, tool_call_id?: string, tool_calls?: any[]}>} chat
-   *   The prompt message array from CHAT_COMPLETION_PROMPT_READY event.
-   * @returns {boolean} True if cleanup was performed.
-   */
+  // ============================================================
+  // 1. Suffix prompt cleanup (CHAT_COMPLETION_PROMPT_READY)
+  // ============================================================
+
   function cleanupToolCallContinuation(chat) {
-    if (!Array.isArray(chat) || chat.length < 3) {
-      return false;
+    if (!Array.isArray(chat) || chat.length < 2) return false;
+
+    var i = chat.length - 1;
+    if (i >= 0 && chat[i].role === 'assistant') i--;
+
+    var suffixIndices = [];
+    while (i >= 0 && (chat[i].role === 'system' || chat[i].role === 'user')) {
+      suffixIndices.push(i);
+      i--;
     }
 
-    // 1. Find the last tool message and the last user message
-    let lastToolIdx = -1;
-    let lastUserIdx = -1;
+    if (i < 0 || chat[i].role !== 'tool') return false;
+    if (suffixIndices.length === 0) return false;
 
-    for (let i = chat.length - 1; i >= 0; i--) {
-      const role = chat[i].role;
-      if (role === 'tool' && lastToolIdx === -1) {
-        lastToolIdx = i;
+    for (var j = 0; j < suffixIndices.length; j++) {
+      var removed = chat.splice(suffixIndices[j], 1)[0];
+      console.debug(LOG_PREFIX + ' Stripped: role=' + removed.role +
+        ', content="' + String(removed.content || '').substring(0, 60) + '..."');
+    }
+
+    var lastMsg = chat[chat.length - 1];
+    if (lastMsg && lastMsg.role === 'assistant' && lastMsg.content) {
+      console.debug(LOG_PREFIX + ' Cleared prefill.');
+      lastMsg.content = '';
+    }
+
+    console.log(LOG_PREFIX + ' Cleaned up: removed ' + suffixIndices.length + ' suffix prompt(s).');
+    return true;
+  }
+
+  // ============================================================
+  // 2. Basket model via display_text
+  // ============================================================
+
+  /**
+   * Find the basket: the assistant message right before the tool invocation.
+   * If AI's empty response was deleted by ST, create one.
+   */
+  function findOrCreateBasket(ctx, toolInvIdx) {
+    var chat = ctx.chat;
+
+    // Look for an assistant message right before the tool invocation
+    for (var i = toolInvIdx - 1; i >= 0; i--) {
+      var msg = chat[i];
+      if (msg.is_user) break; // Different turn
+      if (!msg.is_system && !msg.is_user) {
+        // Found an assistant message
+        if (!msg.extra) msg.extra = {};
+        msg.extra[BASKET_FLAG] = true;
+        return { idx: i, msg: msg };
       }
-      if (role === 'user' && lastUserIdx === -1) {
-        lastUserIdx = i;
+    }
+
+    // No assistant message found (AI's empty response was deleted).
+    // Create one right before the tool invocation.
+    var newMsg = {
+      name: ctx.name2 || 'Assistant',
+      is_user: false,
+      is_system: false,
+      mes: '',
+      extra: {},
+    };
+    newMsg.extra[BASKET_FLAG] = true;
+
+    // Insert before the tool invocation
+    chat.splice(toolInvIdx, 0, newMsg);
+    ctx.addOneMessage(newMsg, { forceId: toolInvIdx });
+
+    console.log(LOG_PREFIX + ' Created basket message at #' + toolInvIdx);
+    return { idx: toolInvIdx, msg: newMsg };
+  }
+
+  /**
+   * Build the display_text for the basket by combining:
+   * basket's original mes + all tool blocks + images + continuation texts
+   */
+  function rebuildBasketDisplay(ctx, basketIdx) {
+    var chat = ctx.chat;
+    var basket = chat[basketIdx];
+    if (!basket || !basket.extra || !basket.extra[BASKET_FLAG]) return;
+
+    // Start with the basket's original mes content
+    var parts = [];
+    var originalMes = (basket.mes || '').trim();
+    if (originalMes) {
+      parts.push(originalMes);
+    }
+
+    // Walk forward from basket, collecting tool invocations and continuations
+    var $ = window.$;
+    for (var i = basketIdx + 1; i < chat.length; i++) {
+      var msg = chat[i];
+
+      // Stop at user message (next turn)
+      if (msg.is_user) break;
+
+      // Tool invocation message
+      if (msg.is_system && msg.extra && msg.extra.tool_invocations) {
+        var invocations = msg.extra.tool_invocations || [];
+        var imageUrls = msg.extra.mcp_images || [];
+
+        // Build details block for each invocation
+        for (var t = 0; t < invocations.length; t++) {
+          var inv = invocations[t];
+          var toolName = inv.displayName || inv.name || 'unknown';
+          var params = typeof inv.parameters === 'string'
+            ? inv.parameters
+            : JSON.stringify(inv.parameters || {}, null, 2);
+          var result = typeof inv.result === 'string'
+            ? inv.result
+            : JSON.stringify(inv.result || '', null, 2);
+
+          parts.push(
+            '<details><summary>▶ Tool: ' + escapeHtml(toolName) + '</summary>\n' +
+            '<pre><code>' + escapeHtml(params) + '</code></pre>\n' +
+            'Result: ' + escapeHtml(result) + '\n' +
+            '</details>'
+          );
+        }
+
+        // Images outside the details block (directly visible)
+        for (var u = 0; u < imageUrls.length; u++) {
+          parts.push('![image](' + imageUrls[u] + ')');
+        }
+
+        // Hide this message in DOM
+        var toolEl = $('#chat .mes[mesid="' + i + '"]');
+        if (toolEl.length) toolEl.attr('data-tooluse-hidden', 'true');
+
+        continue;
       }
-      // Stop early once both are found
-      if (lastToolIdx !== -1 && lastUserIdx !== -1) {
+
+      // Continuation (assistant message after tool invocation)
+      if (!msg.is_system && !msg.is_user) {
+        var contText = (msg.mes || '').trim();
+        if (contText && contText !== '...') {
+          parts.push(contText);
+        }
+
+        // Hide this message in DOM
+        var contEl = $('#chat .mes[mesid="' + i + '"]');
+        if (contEl.length) contEl.attr('data-tooluse-hidden', 'true');
+
+        continue;
+      }
+    }
+
+    // Set display_text on the basket
+    basket.extra.display_text = parts.join('\n\n');
+
+    // Update basket DOM using ST's updateMessageBlock (runs messageFormatting)
+    if (ctx.updateMessageBlock) {
+      ctx.updateMessageBlock(basketIdx, basket);
+    } else {
+      // Fallback: manual DOM update
+      var basketEl = $('#chat .mes[mesid="' + basketIdx + '"]');
+      if (basketEl.length) {
+        var mesText = basketEl.find('.mes_text');
+        if (mesText.length) {
+          // Basic rendering: escape HTML but handle markdown images
+          var html = escapeHtml(basket.extra.display_text)
+            .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<p><img src="$2" alt="$1" style="max-width:100%;border-radius:8px;margin-top:8px;"></p>')
+            .replace(/&lt;details&gt;/g, '<details>')
+            .replace(/&lt;\/details&gt;/g, '</details>')
+            .replace(/&lt;summary&gt;/g, '<summary>')
+            .replace(/&lt;\/summary&gt;/g, '</summary>')
+            .replace(/&lt;pre&gt;&lt;code&gt;/g, '<pre><code>')
+            .replace(/&lt;\/code&gt;&lt;\/pre&gt;/g, '</code></pre>')
+            .replace(/\n/g, '<br>');
+          mesText.html(html);
+        }
+      }
+    }
+  }
+
+  /**
+   * TOOL_CALLS_RENDERED: tool invocation message is rendered.
+   * Find/create basket, rebuild display.
+   */
+  function onToolCallsRendered(ctx) {
+    var chat = ctx.chat;
+
+    // Find the latest tool invocation message
+    var toolIdx = -1;
+    for (var i = chat.length - 1; i >= 0; i--) {
+      if (chat[i].is_system && chat[i].extra && chat[i].extra.tool_invocations) {
+        toolIdx = i;
+        break;
+      }
+    }
+    if (toolIdx === -1) return;
+
+    // Find or create basket
+    var basket = findOrCreateBasket(ctx, toolIdx);
+
+    // Rebuild display
+    rebuildBasketDisplay(ctx, basket.idx);
+
+    // Save
+    if (ctx.saveChat) ctx.saveChat();
+
+    console.log(LOG_PREFIX + ' Basket updated with tool call at #' + toolIdx);
+  }
+
+  /**
+   * CHARACTER_MESSAGE_RENDERED: continuation message is rendered.
+   * If there's an active basket, rebuild display to include continuation.
+   */
+  function onCharacterMessageRendered(ctx, messageId) {
+    var chat = ctx.chat;
+    if (!chat || messageId < 0 || messageId >= chat.length) return;
+
+    var msg = chat[messageId];
+    if (!msg || msg.is_user || msg.is_system) return;
+
+    // Don't process if this IS the basket
+    if (msg.extra && msg.extra[BASKET_FLAG]) return;
+
+    // Find active basket in this turn
+    var basketIdx = -1;
+    for (var i = messageId - 1; i >= 0; i--) {
+      if (chat[i].is_user) break;
+      if (chat[i].extra && chat[i].extra[BASKET_FLAG]) {
+        basketIdx = i;
         break;
       }
     }
 
-    // 2. No tool message → not a tool call at all
-    if (lastToolIdx === -1) {
-      return false;
-    }
+    if (basketIdx === -1) return; // No basket, normal message
 
-    // 3. If a user message appears AFTER the last tool message,
-    //    this is a new conversation turn, not a continuation → don't touch
-    if (lastUserIdx > lastToolIdx) {
-      return false;
-    }
+    // Rebuild basket display to include this continuation
+    rebuildBasketDisplay(ctx, basketIdx);
 
-    // 4. This IS a tool call continuation.
-    //    Find messages between lastToolIdx and the end that should be stripped.
-    //    Keep: tool messages, assistant messages that are the final prefill
-    //    Strip: system messages, user messages (these are suffix prompts)
+    // Save
+    if (ctx.saveChat) ctx.saveChat();
 
-    const toRemove = [];
-    let lastAssistantIdx = -1;
+    console.log(LOG_PREFIX + ' Basket updated with continuation #' + messageId);
+  }
 
-    for (let i = lastToolIdx + 1; i < chat.length; i++) {
-      const role = chat[i].role;
-      if (role === 'system' || role === 'user') {
-        toRemove.push(i);
-      } else if (role === 'assistant') {
-        lastAssistantIdx = i;
-      }
-    }
+  // ============================================================
+  // Helpers
+  // ============================================================
 
-    // Nothing to strip
-    if (toRemove.length === 0) {
-      return false;
-    }
-
-    // 5. Remove suffix prompts (iterate in reverse to preserve indices)
-    for (let i = toRemove.length - 1; i >= 0; i--) {
-      const removed = chat.splice(toRemove[i], 1)[0];
-      console.debug(
-        `${LOG_PREFIX} Stripped suffix prompt: role=${removed.role}, ` +
-        `content="${String(removed.content ?? '').substring(0, 80)}..."`,
-      );
-    }
-
-    // 6. Clear assistant prefill content (if exists and is the last message)
-    //    The prefill was designed for normal conversation turns, not continuations.
-    if (lastAssistantIdx !== -1) {
-      // Recalculate index after splicing
-      const lastMsg = chat[chat.length - 1];
-      if (lastMsg && lastMsg.role === 'assistant' && lastMsg.content) {
-        console.debug(
-          `${LOG_PREFIX} Cleared assistant prefill: "${String(lastMsg.content).substring(0, 80)}..."`,
-        );
-        lastMsg.content = '';
-      }
-    }
-
-    console.log(
-      `${LOG_PREFIX} Cleaned up tool call continuation: removed ${toRemove.length} suffix prompt(s).`,
-    );
-
-    return true;
+  function escapeHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
   }
 
   // ============================================================
@@ -129,27 +283,38 @@
   // ============================================================
 
   function init() {
-    const ctx = SillyTavern?.getContext?.();
+    var ctx = SillyTavern && SillyTavern.getContext ? SillyTavern.getContext() : null;
     if (!ctx) {
-      console.warn(`${LOG_PREFIX} SillyTavern context not available.`);
+      console.warn(LOG_PREFIX + ' SillyTavern context not available.');
       return;
     }
 
-    const { eventSource, event_types } = ctx;
+    var eventSource = ctx.eventSource;
+    var event_types = ctx.event_types;
 
-    eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, (eventData) => {
+    // 1. Strip suffix prompts
+    eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, function (eventData) {
       if (eventData.dryRun) return;
       cleanupToolCallContinuation(eventData.chat);
     });
 
-    console.log(`${LOG_PREFIX} Initialized. Suffix prompts will be stripped from tool call continuations.`);
+    // 2. Basket: handle tool invocation
+    eventSource.on(event_types.TOOL_CALLS_RENDERED, function () {
+      onToolCallsRendered(ctx);
+    });
+
+    // 3. Basket: handle continuation
+    eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, function (messageId) {
+      onCharacterMessageRendered(ctx, messageId);
+    });
+
+    console.log(LOG_PREFIX + ' Initialized: suffix cleanup + basket model (display_text).');
   }
 
-  // Try init on APP_READY, with immediate fallback
-  const ctx = SillyTavern?.getContext?.();
+  var ctx = SillyTavern && SillyTavern.getContext ? SillyTavern.getContext() : null;
   if (ctx) {
-    let initialized = false;
-    const tryInit = () => {
+    var initialized = false;
+    var tryInit = function () {
       if (initialized) return;
       initialized = true;
       init();
