@@ -68,12 +68,20 @@
   function findOrCreateBasket(ctx, toolInvIdx) {
     var chat = ctx.chat;
 
-    // Look for an assistant message right before the tool invocation
+    // First: look for an EXISTING basket in the same turn (reuse it)
+    for (var i = toolInvIdx - 1; i >= 0; i--) {
+      if (chat[i].is_user) break; // Different turn
+      if (chat[i].extra && chat[i].extra[BASKET_FLAG]) {
+        return { idx: i, msg: chat[i] };
+      }
+    }
+
+    // Second: no existing basket, find the nearest assistant message
     for (var i = toolInvIdx - 1; i >= 0; i--) {
       var msg = chat[i];
       if (msg.is_user) break; // Different turn
       if (!msg.is_system && !msg.is_user) {
-        // Found an assistant message
+        // Found an assistant message — promote to basket
         if (!msg.extra) msg.extra = {};
         msg.extra[BASKET_FLAG] = true;
         return { idx: i, msg: msg };
