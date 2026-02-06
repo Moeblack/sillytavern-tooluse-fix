@@ -29,6 +29,9 @@
   function cleanupToolCallContinuation(chat) {
     if (!Array.isArray(chat) || chat.length < 2) return false;
 
+    var changed = false;
+
+    // --- Pass 1: strip suffix prompts between tool result and continuation ---
     var i = chat.length - 1;
     if (i >= 0 && chat[i].role === 'assistant') i--;
 
@@ -38,23 +41,37 @@
       i--;
     }
 
-    if (i < 0 || chat[i].role !== 'tool') return false;
-    if (suffixIndices.length === 0) return false;
+    if (i >= 0 && chat[i].role === 'tool' && suffixIndices.length > 0) {
+      for (var j = 0; j < suffixIndices.length; j++) {
+        var removed = chat.splice(suffixIndices[j], 1)[0];
+        console.debug(LOG_PREFIX + ' Stripped: role=' + removed.role +
+          ', content="' + String(removed.content || '').substring(0, 60) + '..."');
+      }
 
-    for (var j = 0; j < suffixIndices.length; j++) {
-      var removed = chat.splice(suffixIndices[j], 1)[0];
-      console.debug(LOG_PREFIX + ' Stripped: role=' + removed.role +
-        ', content="' + String(removed.content || '').substring(0, 60) + '..."');
+      var lastMsg = chat[chat.length - 1];
+      if (lastMsg && lastMsg.role === 'assistant' && lastMsg.content) {
+        console.debug(LOG_PREFIX + ' Cleared prefill.');
+        lastMsg.content = '';
+      }
+
+      console.log(LOG_PREFIX + ' Cleaned up: removed ' + suffixIndices.length + ' suffix prompt(s).');
+      changed = true;
     }
 
-    var lastMsg = chat[chat.length - 1];
-    if (lastMsg && lastMsg.role === 'assistant' && lastMsg.content) {
-      console.debug(LOG_PREFIX + ' Cleared prefill.');
-      lastMsg.content = '';
+    // --- Pass 2: remove empty assistant messages after tool results ---
+    // The basket already absorbed continuation content into its mes.
+    // Empty shells left behind cause Gemini "required oneof field 'data'" error.
+    for (var k = chat.length - 1; k > 0; k--) {
+      if (chat[k].role === 'assistant' && !chat[k].content && !chat[k].tool_calls) {
+        if (chat[k - 1].role === 'tool') {
+          chat.splice(k, 1);
+          console.debug(LOG_PREFIX + ' Removed empty assistant after tool result at index ' + k);
+          changed = true;
+        }
+      }
     }
 
-    console.log(LOG_PREFIX + ' Cleaned up: removed ' + suffixIndices.length + ' suffix prompt(s).');
-    return true;
+    return changed;
   }
 
   // ============================================================
@@ -167,6 +184,13 @@
             'Result: ' + escapeHtml(result) + '\n' +
             '</details>'
           );
+
+          // Also feed result into textParts so basket.mes is never empty.
+          // This prevents Gemini from receiving an empty model Content
+          // (which triggers "required oneof field 'data'" error).
+          if (result) {
+            textParts.push(result);
+          }
         }
 
         // Images outside the details block (directly visible)
