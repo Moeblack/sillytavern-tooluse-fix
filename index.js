@@ -208,6 +208,9 @@
         }
       }
     }
+
+    // Keep DOM flags + swipe proxy UI in sync with the current last message
+    updateBasketSwipeProxyUi(ctx, basketIdx);
   }
 
   /**
@@ -274,6 +277,30 @@
     console.log(LOG_PREFIX + ' Basket updated with continuation #' + messageId);
   }
 
+  function onMessageSwiped(ctx, messageId) {
+    var chat = ctx.chat;
+    if (!Array.isArray(chat) || chat.length === 0) return;
+
+    var id = (typeof messageId === 'number' && !isNaN(messageId)) ? messageId : (chat.length - 1);
+    id = Math.min(Math.max(id, 0), chat.length - 1);
+
+    // Find basket in the same turn
+    var basketIdx = -1;
+    for (var i = id; i >= 0; i--) {
+      if (chat[i].is_user) break;
+      if (chat[i].extra && chat[i].extra[BASKET_FLAG]) {
+        basketIdx = i;
+        break;
+      }
+    }
+    if (basketIdx === -1) return;
+
+    rebuildBasketDisplay(ctx, basketIdx);
+    if (ctx.saveChat) ctx.saveChat();
+
+    console.log(LOG_PREFIX + ' Basket updated after swipe #' + id);
+  }
+
   // ============================================================
   // Helpers
   // ============================================================
@@ -284,6 +311,107 @@
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+  }
+
+  function isBasketInLastTurn(chat, basketIdx) {
+    for (var i = basketIdx + 1; i < chat.length; i++) {
+      if (chat[i] && chat[i].is_user) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Marks the basket DOM node and, when applicable, shows swipe controls on it.
+   * IMPORTANT: The actual swipe target remains chat[chat.length - 1].
+   */
+  function updateBasketSwipeProxyUi(ctx, basketIdx) {
+    var $ = window.$;
+    if (!$) return;
+
+    var chat = ctx.chat;
+    if (!Array.isArray(chat) || chat.length === 0) return;
+
+    var basketEl = $('#chat .mes[mesid="' + basketIdx + '"]');
+    if (!basketEl.length) return;
+
+    // Only one swipe proxy should be active in the DOM at a time.
+    $('#chat .mes[data-tooluse-swipe-proxy="true"]').not(basketEl).removeAttr('data-tooluse-swipe-proxy');
+
+    // Always mark the basket message in DOM
+    basketEl.attr('data-tooluse-basket', 'true');
+
+    // Only the last turn can proxy swipes (core only allows swiping the last message)
+    var inLastTurn = isBasketInLastTurn(chat, basketIdx);
+    var lastMsg = chat[chat.length - 1];
+
+    var lastMsgSwipeable =
+      !!lastMsg &&
+      !lastMsg.is_user &&
+      !(lastMsg.extra && lastMsg.extra.isSmallSys) &&
+      !(lastMsg.extra && lastMsg.extra.swipeable === false);
+
+    var shouldProxy = inLastTurn && lastMsgSwipeable;
+    if (shouldProxy) {
+      basketEl.attr('data-tooluse-swipe-proxy', 'true');
+    } else {
+      basketEl.removeAttr('data-tooluse-swipe-proxy');
+      return;
+    }
+
+    // Sync counter + chevrons with the last message swipe state
+    var total = (lastMsg && Array.isArray(lastMsg.swipes) && lastMsg.swipes.length) ? lastMsg.swipes.length : 1;
+    var swipeId = (lastMsg && typeof lastMsg.swipe_id === 'number') ? lastMsg.swipe_id : 0;
+    var current = swipeId + 1;
+    var counterText = (isNaN(current) || isNaN(total)) ? '' : (current + '\u200b/\u200b' + total);
+
+    var counterEl = basketEl.find('.swipes-counter');
+    if (counterEl.length) {
+      counterEl.text(counterText).prop('hidden', false);
+    }
+
+    var leftEl = basketEl.find('.swipe_left');
+    if (leftEl.length) {
+      leftEl.prop('hidden', total <= 1);
+    }
+
+    var rightEl = basketEl.find('.swipe_right');
+    if (rightEl.length) {
+      rightEl.prop('hidden', false);
+    }
+  }
+
+  function installSwipeProxyHandlers(ctx) {
+    var $ = window.$;
+    if (!$) return;
+
+    // Prevent duplicate handlers if init() ever runs twice.
+    if (installSwipeProxyHandlers._installed) return;
+    installSwipeProxyHandlers._installed = true;
+
+    // Click proxy: basket chevrons -> swipe last message (DO NOT pass the click event)
+    $(document).on('click', '.mes[data-tooluse-swipe-proxy="true"] .swipe_right', async function (e) {
+      try {
+        e && e.preventDefault && e.preventDefault();
+        e && e.stopPropagation && e.stopPropagation();
+        if (ctx && ctx.swipe && typeof ctx.swipe.right === 'function') {
+          await ctx.swipe.right(null, { source: 'keyboard', repeated: false });
+        }
+      } catch (err) {
+        console.warn(LOG_PREFIX + ' Swipe proxy (right) failed', err);
+      }
+    });
+
+    $(document).on('click', '.mes[data-tooluse-swipe-proxy="true"] .swipe_left', async function (e) {
+      try {
+        e && e.preventDefault && e.preventDefault();
+        e && e.stopPropagation && e.stopPropagation();
+        if (ctx && ctx.swipe && typeof ctx.swipe.left === 'function') {
+          await ctx.swipe.left(null, { source: 'keyboard', repeated: false });
+        }
+      } catch (err) {
+        console.warn(LOG_PREFIX + ' Swipe proxy (left) failed', err);
+      }
+    });
   }
 
   // ============================================================
@@ -315,6 +443,54 @@
     eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, function (messageId) {
       onCharacterMessageRendered(ctx, messageId);
     });
+
+    // 3.5 Basket: refresh after swipe (proxy or normal)
+    eventSource.on(event_types.MESSAGE_SWIPED, function (messageId) {
+      onMessageSwiped(ctx, messageId);
+    });
+
+    // 4. Rebuild all baskets on chat restore (hide continuations, refresh display)
+    eventSource.on(event_types.CHAT_CHANGED, function () {
+      var chat = ctx.chat;
+      if (!Array.isArray(chat) || chat.length === 0) return;
+
+      for (var i = 0; i < chat.length; i++) {
+        if (chat[i].extra && chat[i].extra[BASKET_FLAG]) {
+          rebuildBasketDisplay(ctx, i);
+        }
+      }
+      console.log(LOG_PREFIX + ' Rebuilt all baskets after chat restore.');
+    });
+
+    // 5. Rebuild basket after message edit (ST renders mes, not display_text)
+    eventSource.on(event_types.MESSAGE_UPDATED, function (messageId) {
+      var chat = ctx.chat;
+      if (!Array.isArray(chat) || messageId < 0 || messageId >= chat.length) return;
+
+      var msg = chat[messageId];
+
+      // If the edited message IS a basket, rebuild it
+      if (msg.extra && msg.extra[BASKET_FLAG]) {
+        rebuildBasketDisplay(ctx, messageId);
+        if (ctx.saveChat) ctx.saveChat();
+        console.log(LOG_PREFIX + ' Rebuilt basket #' + messageId + ' after edit.');
+        return;
+      }
+
+      // If the edited message is inside a basket's turn, find and rebuild the basket
+      for (var i = messageId - 1; i >= 0; i--) {
+        if (chat[i].is_user) break;
+        if (chat[i].extra && chat[i].extra[BASKET_FLAG]) {
+          rebuildBasketDisplay(ctx, i);
+          if (ctx.saveChat) ctx.saveChat();
+          console.log(LOG_PREFIX + ' Rebuilt basket #' + i + ' after editing msg #' + messageId);
+          return;
+        }
+      }
+    });
+
+    // 6. Swipe proxy: make basket swipes clickable
+    installSwipeProxyHandlers(ctx);
 
     console.log(LOG_PREFIX + ' Initialized: suffix cleanup + basket model (display_text).');
   }

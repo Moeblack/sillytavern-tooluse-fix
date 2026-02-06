@@ -7,3 +7,11 @@
 .mes[data-tooluse-hidden="true"] {
   display: none !important;
 }
+
+/* Tool Use Fix: show swipe controls on the basket proxy message */
+body:not(.hideAllSwipeButtons) .mes[data-tooluse-swipe-proxy="true"] :is(.swipe_left, .swipe_right, .swipes-counter) {
+  opacity: 0.3 !important;
+  visibility: visible !important;
+  interactivity: auto !important;
+  pointer-events: auto !important;
+}
