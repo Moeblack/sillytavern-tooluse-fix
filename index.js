@@ -91,7 +91,7 @@
     // No assistant message found (AI's empty response was deleted).
     // Create one right before the tool invocation.
     var newMsg = {
-      name: ctx.name2 || 'Assistant',
+      name: getLiveName2(ctx) || 'Assistant',
       is_user: false,
       is_system: false,
       mes: '',
@@ -116,11 +116,25 @@
     var basket = chat[basketIdx];
     if (!basket || !basket.extra || !basket.extra[BASKET_FLAG]) return;
 
-    // Start with the basket's original mes content
+    // Fix basket name: if it's "SillyTavern System" or empty, use the character name
+    var liveName = getLiveName2(ctx);
+    if (liveName && (!basket.name || basket.name === 'SillyTavern System')) {
+      basket.name = liveName;
+    }
+
+    // Snapshot basket's own original mes (before any continuation was merged in)
+    if (basket.extra.original_mes === undefined) {
+      basket.extra.original_mes = basket.mes || '';
+    }
+    var originalMes = (basket.extra.original_mes || '').trim();
+
+    // Collect display parts (tool blocks + images + text) AND plain text parts separately
     var parts = [];
-    var originalMes = (basket.mes || '').trim();
+    var textParts = [];
+
     if (originalMes) {
       parts.push(originalMes);
+      textParts.push(originalMes);
     }
 
     // Walk forward from basket, collecting tool invocations and continuations
@@ -168,10 +182,12 @@
       }
 
       // Continuation (assistant message after tool invocation)
+      // NOTE: we read msg.mes but NEVER clear it — keeps rebuild idempotent
       if (!msg.is_system && !msg.is_user) {
         var contText = (msg.mes || '').trim();
         if (contText && contText !== '...') {
           parts.push(contText);
+          textParts.push(contText);
         }
 
         // Hide this message in DOM
@@ -182,7 +198,10 @@
       }
     }
 
-    // Set display_text on the basket
+    // Write plain text into basket.mes so the editor shows real content
+    basket.mes = textParts.join('\n\n');
+
+    // Set display_text on the basket (includes tool blocks + images + text)
     basket.extra.display_text = parts.join('\n\n');
 
     // Update basket DOM using ST's updateMessageBlock (runs messageFormatting)
@@ -206,6 +225,15 @@
             .replace(/\n/g, '<br>');
           mesText.html(html);
         }
+      }
+    }
+
+    // Update basket header name in DOM (updateMessageBlock only touches .mes_text)
+    if ($) {
+      var nameEl = $('#chat .mes[mesid="' + basketIdx + '"]');
+      if (nameEl.length) {
+        nameEl.find('.ch_name .name_text').text(basket.name);
+        nameEl.attr('ch_name', basket.name);
       }
     }
 
@@ -311,6 +339,20 @@
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+  }
+
+  /**
+   * Returns a fresh name2 (character name) by re-calling getContext().
+   * ctx.name2 is a snapshot that may still be "SillyTavern System" at init time.
+   */
+  function getLiveName2(ctx) {
+    try {
+      var fresh = SillyTavern && SillyTavern.getContext ? SillyTavern.getContext() : null;
+      var n2 = fresh && fresh.name2;
+      if (typeof n2 === 'string' && n2.trim() && n2 !== 'SillyTavern System') return n2;
+    } catch (e) { /* ignore */ }
+    var fallback = ctx && typeof ctx.name2 === 'string' ? ctx.name2 : '';
+    return (fallback && fallback !== 'SillyTavern System') ? fallback : '';
   }
 
   function isBasketInLastTurn(chat, basketIdx) {
